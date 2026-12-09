@@ -1,17 +1,28 @@
 """
 Hybrid AI role in DevGuardAI:
-1. explain_vulnerability() — explains + suggests a fix for each finding
-   the regex scanner already caught.
-2. audit_code() — independently reviews the FULL file for issues the
-   scanner's fixed patterns can't catch: broken auth/authorization
-   logic, missing input validation, insecure session/token handling,
-   logic-level flaws in things like a UserController or LoginLogger,
-   etc. This is what lets a scan surface real problems even when the
-   regex scanner finds nothing on its own.
+1. explain_vulnerability() - explains + suggests a fix for a vulnerability
+   type the regex scanner already caught.
+2. review_file() - ONE call per file that (a) checks each scanner finding in
+   context (real / false positive / uncertain) and (b) looks for gaps the
+   scanner's fixed patterns can't catch (missing authorization, input
+   validation, token handling, sensitive data in logs, ...).
+   audit_code() is kept as a thin wrapper that returns only the new findings.
+
+Reliability features: retry with backoff on rate limits, a pause ("circuit
+breaker") after repeated failure so one outage does not trigger dozens of
+failing calls, an in-memory cache, and validation of AI output against the
+real file so invented findings or wrong line numbers are dropped.
 """
 
-import os
+import hashlib
 import json
+import logging
+import os
+import random
+import re
+import threading
+import time
+
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
@@ -19,12 +30,11 @@ from dotenv import load_dotenv
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
+logger = logging.getLogger("devguard.ai")
+
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-# Guard against a missing key, AND cap how long a single Gemini call
-# can take. Without a timeout, one slow/stuck API call blocks the
-# whole /upload request indefinitely — this is the most likely cause
-# of a scan that hangs forever on the loading screen for a big project.
+# One slow/stuck call must not hang the whole /upload request.
 client = None
 if GEMINI_API_KEY:
     try:
@@ -35,23 +45,131 @@ if GEMINI_API_KEY:
     except Exception:
         client = None
 
-# gemini-2.5-flash was retired for new API keys; Google's own API error
-# points new callers at gemini-3.6-flash as the replacement.
-MODEL_NAME = "gemini-3.6-flash"
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+
+MAX_RETRIES = 2            # 3 attempts in total
+MAX_RETRY_WAIT = 20.0      # never sleep longer than this between attempts (seconds)
+BREAKER_SECONDS = 60       # pause all AI calls this long after a final failure
+MAX_AUDIT_CHARS = 12_000   # source characters sent per file
+PROMPT_VERSION = "v2"
+VERDICTS = ("real", "false_positive", "uncertain")
 
 
 class AIUnavailableError(Exception):
     """Raised when the Gemini call itself couldn't be completed (quota
-    exhausted, rate-limited, etc) — as opposed to the model running fine
-    and simply reporting no findings. Callers must not treat this the
-    same as a clean result."""
+    exhausted, rate-limited, not configured, ...) - as opposed to the model
+    running fine and simply reporting no findings. Callers must not treat
+    this the same as a clean result."""
     pass
+
+
+# ---------------------------------------------------------------
+# Error classification, retry and circuit breaker
+# ---------------------------------------------------------------
+_lock = threading.Lock()
+_blocked_until = 0.0
 
 
 def _is_quota_or_rate_limit_error(exc: Exception) -> bool:
     text = str(exc)
     return "429" in text or "RESOURCE_EXHAUSTED" in text or "quota" in text.lower()
 
+
+def _is_daily_quota(exc: Exception) -> bool:
+    return bool(re.search(r"per\s*day|PerDay|daily", str(exc), re.I))
+
+
+def _is_retryable(exc: Exception) -> bool:
+    text = str(exc)
+    return bool(
+        re.search(r"\b(429|500|502|503|504)\b", text)
+        or re.search(r"RESOURCE_EXHAUSTED|UNAVAILABLE|overloaded|DEADLINE_EXCEEDED|timed out|timeout",
+                     text, re.I)
+    )
+
+
+def _retry_delay(exc: Exception):
+    """Seconds the API asked us to wait ('retry in 23.4s' / retryDelay: '23s')."""
+    m = re.search(r"retry(?:Delay)?[^0-9]{0,20}(\d+(?:\.\d+)?)\s*s", str(exc), re.I)
+    return float(m.group(1)) if m else None
+
+
+def _breaker_open() -> bool:
+    return time.time() < _blocked_until
+
+
+def _open_breaker(seconds: float = BREAKER_SECONDS) -> None:
+    global _blocked_until
+    with _lock:
+        _blocked_until = time.time() + seconds
+
+
+def reset_breaker() -> None:
+    global _blocked_until
+    with _lock:
+        _blocked_until = 0.0
+
+
+def _generate(prompt: str, config=None):
+    """One Gemini call with retry/backoff. Raises AIUnavailableError when the
+    service cannot be used right now; other errors propagate unchanged."""
+    if client is None:
+        raise AIUnavailableError("GEMINI_API_KEY is not configured")
+    if _breaker_open():
+        raise AIUnavailableError("AI temporarily paused after repeated errors")
+
+    last = None
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            kwargs = {"model": MODEL_NAME, "contents": prompt}
+            if config is not None:
+                kwargs["config"] = config
+            return client.models.generate_content(**kwargs)
+        except Exception as e:
+            if not _is_retryable(e):
+                raise
+            last = e
+            if _is_daily_quota(e) or attempt == MAX_RETRIES:
+                break
+            wait = _retry_delay(e)
+            if wait is None:
+                wait = (2 ** (attempt + 1)) + random.random()
+            if wait > MAX_RETRY_WAIT:
+                break
+            logger.warning("Gemini busy (%s); retrying in %.1fs", type(e).__name__, wait)
+            time.sleep(wait)
+
+    _open_breaker()
+    raise AIUnavailableError(str(last)) from last
+
+
+# ---------------------------------------------------------------
+# Cache (in memory, shared by all requests in this process)
+# ---------------------------------------------------------------
+_cache = {}
+_CACHE_MAX = 500
+
+
+def _key(*parts) -> str:
+    raw = "|".join([MODEL_NAME, PROMPT_VERSION] + [str(p) for p in parts])
+    return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _cache_get(key):
+    with _lock:
+        return _cache.get(key)
+
+
+def _cache_put(key, value):
+    with _lock:
+        if len(_cache) >= _CACHE_MAX:
+            _cache.pop(next(iter(_cache)))
+        _cache[key] = value
+
+
+# ---------------------------------------------------------------
+# Static guidance used when the AI cannot be reached
+# ---------------------------------------------------------------
 FALLBACK = {
     "SQL Injection": {
         "explanation": "This query is built by concatenating input directly into SQL, letting an attacker inject their own SQL and read, modify, or delete data they shouldn't have access to.",
@@ -70,8 +188,8 @@ FALLBACK = {
         ],
     },
     "Weak Password": {
-        "explanation": "A weak or common password is hardcoded in source. Hardcoded credentials can't be rotated and are trivially guessable.",
-        "secure_fix": "Remove the hardcoded value and require a strong password set at runtime/configuration.",
+        "explanation": "A weak or common password is hardcoded in source, or the password policy accepts very short passwords. Hardcoded credentials can't be rotated and are trivially guessable.",
+        "secure_fix": "Remove the hardcoded value and require a strong password (at least 8 characters, ideally 12+) set at runtime/configuration.",
         "prevention_tips": [
             "Never hardcode credentials in source code.",
             "Enforce a minimum password strength policy wherever passwords are set.",
@@ -112,9 +230,27 @@ def _fallback(issue_type: str) -> dict:
     })
 
 
+def fallback_explanation(issue_type: str) -> dict:
+    """Public: static explanation, fix and tips for a vulnerability type."""
+    return _fallback(issue_type)
+
+
+# ---------------------------------------------------------------
+# JSON helpers
+# ---------------------------------------------------------------
+def _load_json(text: str):
+    cleaned = (text or "").strip().replace("```json", "").replace("```", "").strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(cleaned[start:end + 1])
+        raise
+
+
 def _parse(text: str) -> dict:
-    cleaned = text.strip().replace("```json", "").replace("```", "").strip()
-    data = json.loads(cleaned)
+    data = _load_json(text)
     return {
         "explanation": data.get("explanation", ""),
         "secure_fix": data.get("secure_fix", ""),
@@ -122,14 +258,19 @@ def _parse(text: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------
+# 1. Explanations (one per vulnerability type, cached)
+# ---------------------------------------------------------------
 def explain_vulnerability(issue_type: str, code_snippet: str) -> dict:
     """
-    Returns {"explanation": str, "secure_fix": str, "prevention_tips": [str]}.
-    Falls back to canned guidance if no API key is set or the call fails,
-    so a scan never breaks on an AI error.
+    Returns {"explanation", "secure_fix", "prevention_tips"}.
+    Raises AIUnavailableError when the AI cannot be reached (callers then use
+    fallback_explanation()); returns static guidance if the reply is unusable.
     """
-    if client is None:
-        return _fallback(issue_type)
+    key = _key("explain", issue_type, code_snippet)
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
 
     prompt = f"""You are an expert cybersecurity code auditor.
 
@@ -145,77 +286,145 @@ Return ONLY valid JSON in this exact format:
   "prevention_tips": ["tip 1", "tip 2"]
 }}
 """
-
+    config = types.GenerateContentConfig(response_mime_type="application/json")
     try:
-        response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
-        return _parse(response.text)
-    except Exception:
+        response = _generate(prompt, config)
+        result = _parse(response.text)
+        if not result["explanation"]:
+            return _fallback(issue_type)
+    except AIUnavailableError:
+        raise
+    except Exception as e:
+        logger.warning("explain_vulnerability fell back to static text: %s", e)
         return _fallback(issue_type)
 
-
-# Cap how much source we send per file — keeps prompts fast/cheap and
-# avoids hitting model input limits on very large files.
-MAX_AUDIT_CHARS = 12_000
+    _cache_put(key, result)
+    return result
 
 
-def audit_code(file_path: str, code_text: str) -> list:
+# ---------------------------------------------------------------
+# 2. Per-file review: verify scanner findings + look for new gaps
+# ---------------------------------------------------------------
+def _norm(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def _match(snippet: str, line_text: str) -> bool:
+    t = _norm(line_text)
+    return bool(t) and (snippet[:60] in t or (len(t) >= 8 and t in snippet))
+
+
+def _locate(code_snippet: str, line_hint, lines):
+    """Find the real line number of a snippet the model quoted, or None if it
+    does not exist in the file (invented finding)."""
+    first = (code_snippet or "").split("\n")[0]
+    snippet = _norm(first)
+    if len(snippet) < 3:
+        return None
+    if isinstance(line_hint, int):
+        for off in (0, -1, 1, -2, 2):
+            n = line_hint + off
+            if 1 <= n <= len(lines) and _match(snippet, lines[n - 1]):
+                return n
+    for n, text in enumerate(lines, 1):
+        if _match(snippet, text):
+            return n
+    return None
+
+
+def _clean_severity(value) -> str:
+    v = str(value or "").strip().lower()
+    return {"high": "High", "critical": "High", "medium": "Medium", "low": "Low"}.get(v, "Medium")
+
+
+def review_file(file_path: str, code_text: str, scanner_findings=None) -> dict:
     """
-    Independently reviews a full file for security issues beyond what
-    the regex scanner's fixed patterns can catch — logic-level flaws
-    like missing authorization checks, broken auth logic, insecure
-    session/token handling, improper error handling that leaks
-    sensitive info, etc.
+    One call per file.
 
-    Returns a list of finding dicts:
-    [{"type", "severity", "line", "code", "ai_explanation", "secure_fix"}]
+    scanner_findings: optional list of {"type", "line", "code"} from the
+    regex scanner; the model judges each one in context.
 
-    Returns an empty list (never fabricates findings) if there's no
-    client, the file is empty, or the call/parse fails — this is
-    supplemental detection, so a safe default is "found nothing new"
-    rather than guessing.
+    Returns {
+      "parsed":   bool,   # False if the reply could not be used
+      "verdicts": {index_in_scanner_findings: {"verdict", "reason"}},
+      "findings": [ {type, severity, file, line, code, ai_explanation,
+                     secure_fix, source="ai"} ]   # validated against the file
+    }
+    Raises AIUnavailableError when the AI could not be used at all.
     """
+    scanner_findings = scanner_findings or []
+    name = os.path.basename(file_path)
+    result = {"parsed": True, "verdicts": {}, "findings": []}
+
     if client is None:
-        print(f"[audit_code] SKIPPED for {file_path} — client is None (no valid GEMINI_API_KEY set)")
-        return []
-    if not code_text.strip():
-        print(f"[audit_code] SKIPPED for {file_path} — file read as empty")
-        return []
+        raise AIUnavailableError("GEMINI_API_KEY is not configured")
+    if not (code_text or "").strip():
+        return result
 
-    truncated = code_text[:MAX_AUDIT_CHARS]
-    print(f"[audit_code] Calling Gemini for {file_path} ({len(truncated)} chars)...")
+    # Number the lines so the model can cite exact line numbers.
+    all_lines = code_text.split("\n")
+    numbered, used = [], 0
+    for i, text in enumerate(all_lines, 1):
+        row = f"{i}: {text}"
+        if used + len(row) + 1 > MAX_AUDIT_CHARS:
+            break
+        numbered.append(row)
+        used += len(row) + 1
+    shown = len(numbered)
 
-    # Framed explicitly as a defensive code-review task performed on the
-    # developer's OWN code, not as "finding vulnerabilities" in the
-    # abstract — some models treat vulnerability-hunting language as
-    # adversarial and refuse outright even for entirely benign code.
+    to_check = [
+        {"id": i, "type": f.get("type"), "line": f.get("line"), "code": str(f.get("code", ""))[:200]}
+        for i, f in enumerate(scanner_findings)
+        if isinstance(f.get("line"), int) and f["line"] <= shown
+    ]
+
+    key = _key("review", name, code_text[:MAX_AUDIT_CHARS], json.dumps(to_check, sort_keys=True))
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+
+    check_block = ""
+    if to_check:
+        check_block = f"""
+TASK 1 - Check the automated tool's findings in context. For each one decide:
+  "real"           - the flagged line is genuinely risky as written
+  "false_positive" - it is safe in context (constant input, parameterized, test data, placeholder, ...)
+  "uncertain"      - cannot tell from this file alone (depends on code elsewhere)
+Judge only from the code shown and give a one-sentence reason.
+
+Findings from the tool:
+{json.dumps(to_check, indent=1)}
+"""
+
     prompt = f"""You are a senior software engineer performing a routine secure-coding
-code review on your own team's file, {os.path.basename(file_path)}, before it
-ships. This is a standard defensive code-quality review, the same kind every
-team runs on its own code before a release.
+code review on your own team's file, {name}, before it ships. This is a
+standard defensive code-quality review, the same kind every team runs on its
+own code before a release.
 
-A separate automated tool already checks for SQL injection, hardcoded
-secrets, weak passwords, insecure HTTP, command injection, and eval/exec
-misuse — skip those, they're already covered.
+The file is shown with line numbers in the form "N: code". Some credential
+values were replaced with <REDACTED>.
+{check_block}
+{"TASK 2" if to_check else "TASK"} - Look for other secure-coding gaps a simple pattern checker would miss. A
+separate tool already reports SQL injection, hardcoded secrets, weak passwords,
+insecure HTTP, command injection and eval/exec misuse, so skip those. Examples
+of what to flag: missing input validation, missing authorization checks on
+sensitive operations, insecure session or token handling, error handling that
+leaks internal details, sensitive data (passwords, tokens, PII) written to
+logs/console in plaintext. Quote the exact line. If the file is fine, return an
+empty list.
 
-Please review the code below for other secure-coding best-practice gaps a
-simple pattern checker would miss, such as: missing input validation, missing
-authorization checks on sensitive operations, insecure session or token
-handling, error handling that could leak internal details, logging or
-printing sensitive data in plaintext (passwords, tokens, API keys, or other
-PII written to logs/console/stdout), or similar defensive-coding gaps. If the
-file is fine as-is, just say so with an empty list.
+Code:
+{chr(10).join(numbered)}
 
-Code to review:
-{truncated}
-
-Respond with ONLY valid JSON in this exact format (empty list if nothing to flag):
+Respond with ONLY valid JSON in this exact format:
 {{
+  "verdicts": [ {{"id": 0, "verdict": "real" | "false_positive" | "uncertain", "reason": "one sentence"}} ],
   "findings": [
     {{
       "type": "short, descriptive name for the gap",
       "severity": "High" | "Medium" | "Low",
-      "line": <line number or null>,
-      "code": "the relevant line or short snippet",
+      "line": <line number>,
+      "code": "the exact relevant line",
       "explanation": "2-3 sentences on why this matters",
       "secure_fix": "a short corrected approach or code snippet"
     }}
@@ -223,71 +432,80 @@ Respond with ONLY valid JSON in this exact format (empty list if nothing to flag
 }}
 """
 
-    # Backup measure alongside the reframed prompt above: lower the
-    # dangerous-content safety threshold for this specific call, since
-    # a defensive code-review tool legitimately needs to discuss
-    # security weaknesses without every mention being treated as risky.
     safety_settings = [
         types.SafetySetting(
             category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
             threshold=types.HarmBlockThreshold.BLOCK_ONLY_HIGH,
         ),
     ]
+    config = types.GenerateContentConfig(
+        safety_settings=safety_settings,
+        response_mime_type="application/json",
+    )
 
     try:
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                safety_settings=safety_settings,
-                # Note: Gemini 3.x models (including gemini-3.6-flash) ignore
-                # temperature/top_p/top_k entirely — Google manages sampling
-                # internally for these models now, so that knob is removed
-                # rather than left in as dead configuration.
-            ),
-        )
-
-        # Distinguish "model refused / returned no candidates" from
-        # "returned text that failed to parse as JSON" — these need
-        # very different fixes, so don't lump them into one error.
-        if not response.candidates:
-            print(f"[audit_code] BLOCKED for {file_path}: no candidates returned "
-                  f"(prompt_feedback={getattr(response, 'prompt_feedback', None)})")
-            return []
-
-        finish_reason = getattr(response.candidates[0], "finish_reason", None)
-        if finish_reason is not None and str(finish_reason) not in ("STOP", "1", "FinishReason.STOP"):
-            print(f"[audit_code] Non-normal finish_reason for {file_path}: {finish_reason}")
-
-        print(f"[audit_code] Raw Gemini response for {file_path}:\n{response.text!r}\n")
-        cleaned = response.text.strip().replace("```json", "").replace("```", "").strip()
-        data = json.loads(cleaned)
-        findings = data.get("findings", []) or []
-        print(f"[audit_code] Parsed {len(findings)} finding(s) for {file_path}")
-
-        results = []
-        for f in findings:
-            if not f.get("type"):
-                continue
-            results.append({
-                "type": f.get("type"),
-                "severity": f.get("severity", "Medium"),
-                "file": os.path.basename(file_path),
-                "line": f.get("line"),
-                "code": f.get("code", ""),
-                "ai_explanation": f.get("explanation", ""),
-                "secure_fix": f.get("secure_fix", ""),
-                "source": "ai",
-            })
-        return results
-    except json.JSONDecodeError:
-        print(f"[audit_code] REFUSED or NON-JSON response for {file_path} — "
-              f"the model likely declined the request rather than returning "
-              f"findings. See the raw response text printed above.")
-        return []
+        response = _generate(prompt, config)
+    except AIUnavailableError:
+        raise
     except Exception as e:
-        if _is_quota_or_rate_limit_error(e):
-            print(f"[audit_code] QUOTA/RATE-LIMIT hit for {file_path}: {e}")
-            raise AIUnavailableError(str(e)) from e
-        print(f"[audit_code] FAILED for {file_path}: {type(e).__name__}: {e}")
-        return []
+        logger.warning("review_file failed for %s: %s: %s", name, type(e).__name__, e)
+        result["parsed"] = False
+        return result
+
+    if not response.candidates:
+        logger.warning("review_file: no candidates for %s (blocked or empty)", name)
+        result["parsed"] = False
+        return result
+
+    try:
+        data = _load_json(response.text)
+    except (json.JSONDecodeError, ValueError, AttributeError):
+        logger.warning("review_file: reply for %s was not valid JSON", name)
+        result["parsed"] = False
+        return result
+
+    # ---- verdicts on scanner findings ----
+    valid_ids = {t["id"] for t in to_check}
+    for v in data.get("verdicts", []) or []:
+        try:
+            idx = int(v.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if idx not in valid_ids:
+            continue
+        verdict = str(v.get("verdict", "")).strip().lower().replace(" ", "_")
+        if verdict not in VERDICTS:
+            verdict = "uncertain"
+        result["verdicts"][idx] = {"verdict": verdict, "reason": str(v.get("reason", ""))[:300]}
+
+    # ---- new findings: keep only those that point at a real line ----
+    seen = set()
+    for f in data.get("findings", []) or []:
+        if not isinstance(f, dict) or not f.get("type"):
+            continue
+        line_no = _locate(f.get("code", ""), f.get("line"), all_lines)
+        if line_no is None:
+            logger.info("Dropped unverifiable AI finding %r for %s", f.get("type"), name)
+            continue
+        dedupe = (str(f["type"]).lower(), line_no)
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        result["findings"].append({
+            "type": str(f["type"])[:80],
+            "severity": _clean_severity(f.get("severity")),
+            "file": name,
+            "line": line_no,
+            "code": _norm(all_lines[line_no - 1])[:300],
+            "ai_explanation": str(f.get("explanation", ""))[:600],
+            "secure_fix": str(f.get("secure_fix", ""))[:600],
+            "source": "ai",
+        })
+
+    _cache_put(key, result)
+    return result
+
+
+def audit_code(file_path: str, code_text: str) -> list:
+    """Backward-compatible wrapper: returns only the new AI findings."""
+    return review_file(file_path, code_text, None)["findings"]
