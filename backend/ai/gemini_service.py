@@ -51,7 +51,7 @@ MAX_RETRIES = 2            # 3 attempts in total
 MAX_RETRY_WAIT = 20.0      # never sleep longer than this between attempts (seconds)
 BREAKER_SECONDS = 60       # pause all AI calls this long after a final failure
 MAX_AUDIT_CHARS = 12_000   # source characters sent per file
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 VERDICTS = ("real", "false_positive", "uncertain")
 
 
@@ -202,7 +202,7 @@ FALLBACK = {
         "secure_fix": "Change the URL scheme from http:// to https://.",
         "prevention_tips": [
             "Use HTTPS for all network requests.",
-            "Enable HSTS on servers you control.",
+            "Never disable TLS certificate verification (for example verify=False).",
         ],
     },
     "Command Injection": {
@@ -215,7 +215,7 @@ FALLBACK = {
     },
     "Dangerous eval()/exec()": {
         "explanation": "eval()/exec() run arbitrary code built from a string at runtime. If any part of that string comes from user input, it allows arbitrary code execution.",
-        "secure_fix": "Replace eval()/exec() with a safe alternative (e.g. ast.literal_eval for data, or an explicit dispatch table for logic).",
+        "secure_fix": "Replace eval()/exec() with a safe alternative: ast.literal_eval only for literal data (it cannot evaluate arithmetic like 2+3), a restricted expression parser such as simpleeval for math, or an explicit dispatch table for logic.",
         "prevention_tips": [
             "Avoid eval()/exec() entirely where a safer alternative exists.",
             "If unavoidable, strictly validate and sandbox the input.",
@@ -392,7 +392,10 @@ TASK 1 - Check the automated tool's findings in context. For each one decide:
   "real"           - the flagged line is genuinely risky as written
   "false_positive" - it is safe in context (constant input, parameterized, test data, placeholder, ...)
   "uncertain"      - cannot tell from this file alone (depends on code elsewhere)
-Judge only from the code shown. For each finding give a one-sentence "reason" that names the
+Judge only from the code shown. When suggesting a replacement for eval()/exec(), do not recommend
+ast.literal_eval for arithmetic or logic: it only parses literal values and fails on expressions
+such as 2+3; suggest a restricted expression parser or an explicit operator whitelist instead.
+For each finding give a one-sentence "reason" that names the
 actual variable or call on that line. When the verdict is "real", also give a "fix": the corrected
 line(s) of code for THAT line (or one short sentence if a code fix is not possible). Leave "fix"
 empty for "false_positive" and "uncertain".
