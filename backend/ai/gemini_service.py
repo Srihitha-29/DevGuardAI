@@ -40,7 +40,7 @@ if GEMINI_API_KEY:
     try:
         client = genai.Client(
             api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=60_000),  # 60s, in ms
+            http_options=types.HttpOptions(timeout=45_000),  # 45s, in ms
         )
     except Exception:
         client = None
@@ -131,6 +131,8 @@ def _generate(prompt: str, config=None):
             last = e
             if _is_daily_quota(e) or attempt == MAX_RETRIES:
                 break
+            if re.search(r"timed out|timeout|DEADLINE_EXCEEDED", str(e), re.I) and attempt >= 1:
+                break  # a request that already timed out twice will not recover
             wait = _retry_delay(e)
             if wait is None:
                 wait = (2 ** (attempt + 1)) + random.random()
@@ -390,7 +392,10 @@ TASK 1 - Check the automated tool's findings in context. For each one decide:
   "real"           - the flagged line is genuinely risky as written
   "false_positive" - it is safe in context (constant input, parameterized, test data, placeholder, ...)
   "uncertain"      - cannot tell from this file alone (depends on code elsewhere)
-Judge only from the code shown and give a one-sentence reason.
+Judge only from the code shown. For each finding give a one-sentence "reason" that names the
+actual variable or call on that line. When the verdict is "real", also give a "fix": the corrected
+line(s) of code for THAT line (or one short sentence if a code fix is not possible). Leave "fix"
+empty for "false_positive" and "uncertain".
 
 Findings from the tool:
 {json.dumps(to_check, indent=1)}
@@ -418,7 +423,7 @@ Code:
 
 Respond with ONLY valid JSON in this exact format:
 {{
-  "verdicts": [ {{"id": 0, "verdict": "real" | "false_positive" | "uncertain", "reason": "one sentence"}} ],
+  "verdicts": [ {{"id": 0, "verdict": "real" | "false_positive" | "uncertain", "reason": "one sentence", "fix": "corrected line(s) or empty"}} ],
   "findings": [
     {{
       "type": "short, descriptive name for the gap",
@@ -476,7 +481,8 @@ Respond with ONLY valid JSON in this exact format:
         verdict = str(v.get("verdict", "")).strip().lower().replace(" ", "_")
         if verdict not in VERDICTS:
             verdict = "uncertain"
-        result["verdicts"][idx] = {"verdict": verdict, "reason": str(v.get("reason", ""))[:300]}
+        fix = str(v.get("fix", "") or "")[:500] if verdict == "real" else ""
+        result["verdicts"][idx] = {"verdict": verdict, "reason": str(v.get("reason", ""))[:300], "fix": fix}
 
     # ---- new findings: keep only those that point at a real line ----
     seen = set()

@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import stat
+import time
 import uuid
 import zipfile
 
@@ -18,8 +19,7 @@ from scanner.eval_exec import detect_eval_exec
 from scanner.security_score import calculate_security_score
 
 # -------- AI import --------
-from ai.gemini_service import (explain_vulnerability, review_file,
-                               fallback_explanation, AIUnavailableError)
+from ai.gemini_service import review_file, fallback_explanation, AIUnavailableError
 
 # -------- Report generation --------
 from report_generator import build_pdf_report
@@ -57,6 +57,7 @@ SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__",
 
 # -------- AI budget (keeps Gemini quota usage predictable) --------
 AI_AUDIT_MAX_FILES = 8        # files sent for AI review per scan (one call each)
+AI_TIME_BUDGET_SECONDS = 90   # stop starting new AI calls after this long; the scan still completes
 
 # Findings the AI judged to be false positives stay in the report (clearly
 # marked) but do not lower the score. Set False to count every finding.
@@ -68,9 +69,71 @@ SCAN_RESULTS = {}
 SEVERITY_ORDER = {"High": 0, "Medium": 1, "Low": 2}
 
 
-@app.get("/")
-def home():
-    return {"application": "DevGuard AI", "version": "4.0", "status": "Running"}
+def normalize_severity(value) -> str:
+    """One vocabulary for every finding (scanner or AI): High, Medium or Low."""
+    t = str(value or "").strip().lower()
+    return {"critical": "High", "high": "High", "medium": "Medium", "moderate": "Medium",
+            "low": "Low", "info": "Low"}.get(t, "Medium")
+
+
+# Domain words an explanation should only use if the code around the flagged line
+# actually involves them (guards against "payment data" for a weather request).
+_DOMAIN_TERMS = ("payment", "credit card", "card number", "billing", "bank",
+                 "patient", "medical", "ssn", "social security", "passport")
+
+
+def grounded(text: str, lines: list, line_no, radius: int = 3) -> bool:
+    low = (text or "").lower()
+    terms = [t for t in _DOMAIN_TERMS if t in low]
+    if not terms or not isinstance(line_no, int):
+        return True
+    ctx = " ".join(lines[max(0, line_no - 1 - radius): line_no + radius]).lower()
+    return all(t in ctx for t in terms)
+
+
+def size_text(n: int) -> str:
+    return f"{n // (1024 * 1024)} MB" if n >= 1024 * 1024 else f"{max(1, n // 1024)} KB"
+
+
+def check_scannable(path: str):
+    """(ok, reason). Rejects empty, whitespace-only, binary and oversized files."""
+    size = os.path.getsize(path)
+    if size == 0:
+        return False, "The uploaded file is empty."
+    if size > MAX_FILE_BYTES:
+        return False, f"The source file is too large (limit {size_text(MAX_FILE_BYTES)})."
+    with open(path, "rb") as f:
+        head = f.read(4096)
+    if b"\x00" in head:
+        return False, "The file looks binary, not source code."
+    if not head.strip():
+        return False, "The uploaded file contains no code (only blank lines)."
+    return True, ""
+
+
+def category_of(type_name: str):
+    """Map a finding's type name (scanner or AI wording) to one of the six
+    scanner categories, or None.
+
+    Used only to decide whether an AI finding repeats something the scanner
+    already reported on the same line. The match is deliberately strict: when
+    in doubt the AI finding is KEPT, because a duplicate costs less than a
+    hidden vulnerability."""
+    t = (type_name or "").lower().replace("-", " ")
+    if "sql injection" in t or "sqli" in t:
+        return "sqli"
+    if "command injection" in t or "os command" in t or "shell injection" in t:
+        return "cmd"
+    if "eval(" in t or "exec(" in t or "eval/exec" in t or "code injection" in t:
+        return "eval"
+    if "weak password" in t or "default password" in t or "password policy" in t:
+        return "weak"
+    if ("insecure http" in t or "plaintext http" in t or "http url" in t
+            or "unencrypted http" in t):
+        return "http"
+    if "hardcoded" in t or "hard coded" in t:
+        return "secret"
+    return None
 
 
 # ---------------------------------------------------------------
@@ -100,7 +163,7 @@ def save_upload(upload: UploadFile, dest: str) -> None:
             if size > MAX_UPLOAD_BYTES:
                 raise HTTPException(
                     status_code=413,
-                    detail=f"File too large (limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
+                    detail=f"File too large (limit {size_text(MAX_UPLOAD_BYTES)}).")
             out.write(chunk)
 
 
@@ -138,7 +201,8 @@ def collect_code_files(root: str):
             if not low.endswith(CODE_EXTENSIONS) or low.endswith(".min.js"):
                 continue
             path = os.path.join(dirpath, fn)
-            if os.path.getsize(path) > MAX_FILE_BYTES or len(found) >= MAX_FILES_PER_SCAN:
+            ok, _reason = check_scannable(path)
+            if not ok or len(found) >= MAX_FILES_PER_SCAN:
                 skipped += 1
                 continue
             found.append(path)
@@ -236,7 +300,16 @@ def upload_file(file: UploadFile = File(...)):
             extract_zip_safely(stored_path, project_folder)
             paths, skipped = collect_code_files(project_folder)
             targets = [(p, os.path.relpath(p, project_folder).replace("\\", "/")) for p in paths]
+            if not targets:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No scannable source files found in the ZIP (supported: "
+                           + ", ".join(CODE_EXTENSIONS) + "). Dependency folders such as "
+                           "node_modules and venv are skipped.")
         else:
+            ok, reason = check_scannable(stored_path)
+            if not ok:
+                raise HTTPException(status_code=400, detail=reason)
             targets = [(stored_path, original_name)]
 
         # ---- 2. Rule-based scan of every file ----
@@ -257,7 +330,10 @@ def upload_file(file: UploadFile = File(...)):
             key=lambda r: (-len(r["scanner_issues"]), -os.path.getsize(r["path"])),
         )[:AI_AUDIT_MAX_FILES]
 
+        ai_deadline = time.monotonic() + AI_TIME_BUDGET_SECONDS
         for rec in to_audit:
+            if time.monotonic() > ai_deadline:
+                break  # out of time: remaining files are covered by the scanner only
             sf = rec["scanner_issues"]
             text = redact_source(read_source(rec["path"]), sf)
             ai_input = [{"type": i["type"], "line": i["line"], "code": redact_for_ai(i)} for i in sf]
@@ -273,18 +349,34 @@ def upload_file(file: UploadFile = File(...)):
                 continue  # unusable reply: this file counts as NOT audited
             ai_files_audited += 1
 
+            src_lines = text.split("\n")
             for idx, v in review.get("verdicts", {}).items():
                 if 0 <= idx < len(sf):
                     sf[idx]["ai_verdict"] = v["verdict"]
-                    sf[idx]["ai_reason"] = v["reason"]
+                    if grounded(v["reason"] + " " + v.get("fix", ""), src_lines, sf[idx]["line"]):
+                        sf[idx]["ai_reason"] = v["reason"]
+                        if v.get("fix"):  # fix written for this exact line
+                            sf[idx]["secure_fix"] = v["fix"]
+                            sf[idx]["fix_source"] = "ai"
+                    else:  # text describes something not near this line: do not show it
+                        sf[idx]["ai_text_dropped"] = True
 
-            taken_lines = {i["line"] for i in sf}
-            scanner_types_here = {i["type"] for i in sf}
+            by_line = {}
+            for i in sf:
+                by_line.setdefault(i["line"], []).append(i)
             for f in review.get("findings", []):
-                if f["line"] in taken_lines or f["type"] in scanner_types_here:
-                    continue  # scanner already reported this line / type here
+                cat = category_of(f["type"])
+                repeats = [i for i in by_line.get(f["line"], [])
+                           if cat is not None and category_of(i["type"]) == cat]
+                if repeats:
+                    # Same kind of issue on the same line: merge, but keep a record
+                    repeats[0].setdefault("ai_also_reported", []).append(f["type"])
+                    continue
                 f["source"] = "ai"
                 f["file"] = rec["display"]
+                if not grounded(f.get("ai_explanation", "") + " " + f.get("secure_fix", ""),
+                                src_lines, f["line"]):
+                    f["ai_explanation"], f["secure_fix"], f["ai_text_dropped"] = "", "", True
                 ai_findings_all.append(f)
 
         if ai_error:
@@ -314,7 +406,17 @@ def upload_file(file: UploadFile = File(...)):
                            str(i.get("file")), i.get("line") or 0),
         )
 
-        # ---- 5. AI explanations: one call per vulnerability TYPE ----
+        for issue in all_issues:
+            issue["severity"] = normalize_severity(issue.get("severity"))
+            if issue.get("source") == "ai":
+                issue["detected_by"] = ["ai"]
+            else:
+                issue["detected_by"] = ["scanner", "ai"] if issue.get("ai_also_reported") else ["scanner"]
+
+        # ---- 5. Explanations and recommendations ----
+        # "Why it's risky" is generic per vulnerability type (built-in text, no AI
+        # call, so it can never describe a different line). The fix is specific to
+        # each line when the AI review wrote one; otherwise the generic fix is used.
         seen_tips, seen_tip_keys = [], set()
 
         def add_tip(tip: str):
@@ -323,26 +425,17 @@ def upload_file(file: UploadFile = File(...)):
                 seen_tip_keys.add(key)
                 seen_tips.append(tip)
 
-        explain_cache, explain_ok = {}, True
         for issue in all_issues:
             if issue.get("source") == "ai":
-                add_tip(f"Review and remediate: {issue['type']}.")
+                fix = (issue.get("secure_fix") or "").strip()
+                add_tip(f"{issue['type']}: {fix}" if fix else f"Review and remediate: {issue['type']}.")
                 continue
-            t = issue["type"]
-            if t not in explain_cache:
-                if explain_ok:
-                    try:
-                        explain_cache[t] = explain_vulnerability(t, redact_for_ai(issue)) or fallback_explanation(t)
-                    except AIUnavailableError:
-                        explain_ok = False
-                    except Exception:
-                        explain_cache[t] = fallback_explanation(t)
-                if t not in explain_cache:  # AI unavailable: use the built-in guidance
-                    explain_cache[t] = fallback_explanation(t)
-            result = explain_cache[t]
-            issue["ai_explanation"] = result.get("explanation", "")
-            issue["secure_fix"] = result.get("secure_fix", "")
-            for tip in result.get("prevention_tips", []):
+            base = fallback_explanation(issue["type"])
+            issue["ai_explanation"] = base["explanation"]
+            if not issue.get("secure_fix"):
+                issue["secure_fix"] = base["secure_fix"]
+                issue["fix_source"] = "static"
+            for tip in base.get("prevention_tips", []):
                 add_tip(tip)
 
         # ---- 6. Score and store ----
@@ -382,6 +475,13 @@ def upload_file(file: UploadFile = File(...)):
             "ai_status": ai_status,
             "ai_files_audited": ai_files_audited,
             "likely_false_positives": likely_fp,
+            "findings_summary": {
+                "total": len(all_issues),
+                "scanner": len(scanner_only),
+                "ai": len(ai_only),
+                "note": "issues_found is ONE list; each item has source = scanner or ai. "
+                        "Do not add scanner and ai counts to the list length twice.",
+            },
         }
     finally:
         # Uploaded code is not kept after the scan.

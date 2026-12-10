@@ -64,18 +64,36 @@ VERDICT_LABEL = {
 # dynamic value (especially source code containing <, > or &) must be escaped
 # before it is placed inside a Paragraph string.
 
+# The built-in PDF fonts only cover Western European characters. Anything else
+# (Telugu, Hindi, emoji, ...) would print as black boxes, so it is shown as "?"
+# and the report says how many characters were affected.
+_replaced = [0]
+
+
+def _latin(text):
+    out = []
+    for ch in str(text):
+        try:
+            ch.encode("cp1252")
+            out.append(ch)
+        except UnicodeEncodeError:
+            out.append("?")
+            _replaced[0] += 1
+    return "".join(out)
+
+
 def esc(value):
     """Escape a plain (single-line) dynamic value for safe use inside a Paragraph."""
     if value is None:
         return ""
-    return xml_escape(str(value))
+    return xml_escape(_latin(value))
 
 
 def esc_code(value):
     """Escape a multi-line code snippet and convert newlines to <br/>."""
     if value is None:
         return ""
-    return xml_escape(str(value)).replace("\n", "<br/>")
+    return xml_escape(_latin(value)).replace("\n", "<br/>")
 
 
 def sev_hex(level):
@@ -167,7 +185,7 @@ def scanner_details(findings):
         if first.get("ai_explanation"):
             block.append(Paragraph(f"<b>Why it's risky:</b> {esc_code(first.get('ai_explanation'))}",
                                    normal_style))
-        if first.get("secure_fix"):
+        if first.get("secure_fix") and first.get("fix_source") != "ai":
             block.append(Paragraph(f"<b>Secure fix:</b> {esc_code(first.get('secure_fix'))}",
                                    normal_style))
         block.append(Spacer(1, 0.05 * inch))
@@ -177,10 +195,19 @@ def scanner_details(findings):
             loc = f"<b>{esc(issue.get('file'))}</b>, line {esc(issue.get('line'))}"
             if issue.get("ai_verdict"):
                 loc += f" &nbsp;-&nbsp; <i>{esc(verdict_text(issue))}</i>"
+            by = issue.get("detected_by") or []
+            if len(by) > 1:
+                loc += " &nbsp;-&nbsp; detected by scanner and AI"
             part = [Paragraph(loc, small_style),
                     Paragraph(esc_code(issue.get("code")), code_style)]
             if issue.get("ai_reason"):
                 part.append(Paragraph(f"AI note: {esc(issue.get('ai_reason'))}", small_style))
+            if issue.get("ai_also_reported"):
+                part.append(Paragraph("AI also reported on this line: "
+                                      + esc(", ".join(issue["ai_also_reported"])), small_style))
+            if issue.get("fix_source") == "ai" and issue.get("secure_fix"):
+                part.append(Paragraph("Suggested fix for this line:", small_style))
+                part.append(Paragraph(esc_code(issue.get("secure_fix")), code_style))
             elements.append(KeepTogether(part))
     return elements
 
@@ -255,6 +282,7 @@ def _page_footer(canvas, doc):
 # ==========================================================
 
 def build_pdf_report(output_path, report):
+    _replaced[0] = 0
     doc = SimpleDocTemplate(output_path, pagesize=A4, title="DevGuard AI Security Audit Report",
                             bottomMargin=0.8 * inch)
     scanner_issues = report.get("issues_found", [])
@@ -334,5 +362,11 @@ def build_pdf_report(output_path, report):
         "Findings are potential vulnerabilities that should be reviewed by a developer; this report is "
         "not a replacement for professional security testing and does not guarantee that every issue "
         "was found. Files are analyzed in an isolated workspace and are never executed.", small_style))
+
+    if _replaced[0]:
+        els.append(Paragraph(
+            f"Note: {_replaced[0]} character(s) outside the Latin alphabet (for example Telugu, Hindi "
+            "or emoji) cannot be shown in this PDF and appear as '?'. The original text is unchanged "
+            "in your source file.", small_style))
 
     doc.build(els, onFirstPage=_page_footer, onLaterPages=_page_footer)
