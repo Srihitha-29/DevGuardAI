@@ -164,7 +164,7 @@ def issue_table(title, findings, show_verdict=False):
 def scanner_details(findings):
     """Scanner findings grouped by type: the explanation and fix are shown once
     per type, then every location with its code and AI check."""
-    elements = [Paragraph("Scanner Findings - Detailed Analysis", heading_style),
+    elements = [Paragraph("Scanner Findings - Explanations and Fixes", heading_style),
                 Spacer(1, 0.08 * inch)]
     if not findings:
         elements.append(Paragraph("No findings available.", normal_style))
@@ -213,7 +213,7 @@ def scanner_details(findings):
 
 
 def ai_details(findings):
-    elements = [Paragraph("AI Findings - Detailed Analysis", heading_style), Spacer(1, 0.08 * inch)]
+    elements = [Paragraph("AI Findings - Explanations and Fixes", heading_style), Spacer(1, 0.08 * inch)]
     if not findings:
         elements.append(Paragraph("No findings available.", normal_style))
         return elements
@@ -310,8 +310,9 @@ def build_pdf_report(output_path, report):
         ("Files Scanned", files_line),
         ("Security Score", f"{esc(score)} / 100"),
         ("Findings by Severity", sev_line),
+        ("Total Findings", esc(len(all_issues))),
         ("Scanner Findings", esc(len(scanner_issues))),
-        ("AI Findings", esc(len(ai_issues))),
+        ("AI Findings", esc(len(ai_issues)) + " (found only by AI)"),
         ("AI Review", esc(ai_short)),
     ]
     if report.get("likely_false_positives"):
@@ -340,13 +341,13 @@ def build_pdf_report(output_path, report):
     els.append(Spacer(1, 0.15 * inch))
 
     # ---- Tables and details ----
-    els += issue_table("Scanner Findings (Rule-Based Detection)", scanner_issues, show_verdict=has_verdicts)
-    els += issue_table("AI Findings (Contextual Security Detection)", ai_issues)
+    els += issue_table(f"Scanner Findings ({len(scanner_issues)})", scanner_issues, show_verdict=has_verdicts)
+    els += issue_table(f"AI Findings ({len(ai_issues)})", ai_issues)
     els += scanner_details(scanner_issues)
     els += ai_details(ai_issues)
 
     # ---- Recommendations ----
-    els.append(Paragraph("Security Recommendations", heading_style))
+    els.append(Paragraph("Good Coding Practices", heading_style))
     recs = report.get("security_recommendations", [])
     if recs:
         for tip in recs:

@@ -412,6 +412,14 @@ def upload_file(file: UploadFile = File(...)):
                 issue["detected_by"] = ["ai"]
             else:
                 issue["detected_by"] = ["scanner", "ai"] if issue.get("ai_also_reported") else ["scanner"]
+            # Labels for the UI. "Detected by" means who FOUND it; the AI review of a
+            # scanner finding is shown separately as "ai_check", never as detection.
+            issue["detection_label"] = {("ai",): "AI", ("scanner", "ai"): "Scanner + AI"}.get(
+                tuple(issue["detected_by"]), "Scanner")
+            issue["ai_confirmed"] = issue.get("ai_verdict") == "real"
+            issue["ai_check"] = {"real": "Confirmed by AI", "false_positive": "Likely false positive",
+                                 "uncertain": "Needs manual review"}.get(
+                issue.get("ai_verdict"), "AI finding" if issue.get("source") == "ai" else "Not AI-checked")
 
         # ---- 5. Explanations and recommendations ----
         # "Why it's risky" is generic per vulnerability type (built-in text, no AI
@@ -475,6 +483,12 @@ def upload_file(file: UploadFile = File(...)):
             "ai_status": ai_status,
             "ai_files_audited": ai_files_audited,
             "likely_false_positives": likely_fp,
+            # Ready-made sections for the UI (no filtering needed on the frontend):
+            #   scanner_findings -> "Scanner findings" section (each item carries its AI fix)
+            #   ai_findings      -> "AI findings" section (only what the AI found on its own)
+            #   security_recommendations -> "Good coding practices"
+            "scanner_findings": scanner_only,
+            "ai_findings": ai_only,
             "findings_summary": {
                 "total": len(all_issues),
                 "scanner": len(scanner_only),
